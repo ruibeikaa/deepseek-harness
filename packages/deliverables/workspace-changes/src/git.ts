@@ -1,9 +1,10 @@
 /** Git working-tree snapshots, tree diffs, and ignore checks through the subprocess capability. */
-import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { copyFile, mkdtemp, rm } from 'node:fs/promises'
 import { join, relative, resolve } from 'node:path'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { parseNumstat, type NumstatEntry } from './numstat.ts'
 import { canonicalPath, isInside, toPosix } from './paths.ts'
+import type { SnapshotStorage } from './store.ts'
 
 /** Milliseconds a git child gets to exit after termination starts; a fixed lifecycle constant. */
 const TERMINATE_GRACE_MS = 2_000
@@ -91,17 +92,19 @@ function ok(result: GitRunResult, what: string): GitRunResult {
   return result
 }
 
-/** The repository enclosing a Session working directory and the private directory its snapshots write to. */
+/** The repository enclosing a Session working directory and the directories its snapshots write to. */
 export interface GitWorkspace {
   /** Repository top-level directory, the root every diff path is relative to. */
   root: string
   /** Absolute git directory holding the repository's index. */
   gitDir: string
-  /** Private directory holding the snapshot object store and each snapshot's scratch index. */
+  /** The Session's private directory holding each snapshot's scratch index. */
   scratch: string
-  /** Environment that routes object writes to the private store and object reads through the repository's store. */
+  /** Object store the snapshots write to, shared by every Session that snapshots this repository. */
+  objects: string
+  /** Environment that routes object writes to the snapshot store and object reads through the repository's store. */
   env: Readonly<Record<string, string>>
-  /** Work-tree paths a snapshot must skip: the private directory when a temporary root lies inside the work tree. */
+  /** Work-tree paths a snapshot must skip: the snapshot directories when a temporary root lies inside the work tree. */
   excludes: readonly string[]
 }
 
@@ -111,33 +114,34 @@ function isMissing(error: unknown): boolean {
 }
 
 /**
- * Locate the repository enclosing a working directory and prepare the private
- * directory its snapshots write to. The repository's own object store is
+ * Locate the repository enclosing a working directory and prepare the
+ * directories its snapshots write to. The repository's own object store is
  * attached read-only as an alternate, so snapshots read committed content from
- * it and write nothing into it. A private directory that lies inside the work
- * tree, as a temporary root under the workspace does, is excluded from every
+ * it and write nothing into it. Snapshot directories that lie inside the work
+ * tree, as a temporary root under the workspace does, are excluded from every
  * snapshot. A directory outside any repository yields null; any other git
  * failure throws.
  * @param git - command runner.
  * @param cwd - absolute Session working directory.
- * @param scratch - yields the private directory for snapshot objects and scratch indexes; called only for a located repository.
+ * @param storage - yields the snapshot directories for a repository's git directory; called only for a located repository.
  * @param signal - cancellation.
  * @returns the repository, or null when the directory is not inside one.
  */
 export async function locateGitWorkspace(
-  git: GitRunner, cwd: string, scratch: () => Promise<string>, signal: AbortSignal,
+  git: GitRunner, cwd: string, storage: (gitDir: string) => Promise<SnapshotStorage>, signal: AbortSignal,
 ): Promise<GitWorkspace | null> {
   const found = await git.run(['rev-parse', '--show-toplevel', '--absolute-git-dir', '--git-path', 'objects'], { cwd, signal })
   if (found.exitCode === 128 && /not a git repository/i.test(found.stderr)) return null
   const lines = ok(found, 'git rev-parse').stdout.split('\n').map(line => resolve(cwd, line))
   const [root, gitDir, repositoryObjects] = lines as [string, string, string]
-  // git reports the canonical root; compare the private directory in the same spelling.
-  const directory = await canonicalPath(await scratch())
-  const objects = join(directory, 'objects')
-  await mkdir(objects, { recursive: true })
-  const excludes = isInside(root, directory) ? [toPosix(relative(root, directory))] : []
+  const directories = await storage(gitDir)
+  // git reports the canonical root; compare the snapshot directories in the same spelling.
+  const [enclosing, scratch, objects] = await Promise.all(
+    [directories.root, directories.scratch, directories.objects].map(path => canonicalPath(path)),
+  ) as [string, string, string]
+  const excludes = isInside(root, enclosing) ? [toPosix(relative(root, enclosing))] : []
   const env = { GIT_OBJECT_DIRECTORY: objects, GIT_ALTERNATE_OBJECT_DIRECTORIES: repositoryObjects }
-  return { root, gitDir, scratch: directory, env, excludes }
+  return { root, gitDir, scratch, objects, env, excludes }
 }
 
 /**

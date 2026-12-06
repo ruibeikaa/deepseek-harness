@@ -19,6 +19,7 @@ import type {} from '@deepseek-ai/dsh-working-directory'
 import type { FsTarget } from '@deepseek-ai/dsh-fs'
 import { GitRunner } from './git.ts'
 import { TurnRecorder } from './recorder.ts'
+import { SnapshotStore, removeExitedHosts } from './store.ts'
 import type { WorkspaceChanges } from './types.ts'
 
 export type {
@@ -105,15 +106,28 @@ export function apply(ctx: Context, config: Config): void {
   const recorders = new Map<Session, TurnRecorder>()
   const mutations = new WeakMap<object, TurnRecorder>()
   const byId = new Map<SessionId, TurnRecorder>()
+  const tempRoot = tmpdir()
+  const store = new SnapshotStore(tempRoot)
+  removeExitedHosts(tempRoot).then((removed) => {
+    if (removed.length > 0) ctx.logger.info(`workspace-changes: removed ${removed.length} snapshot directories of exited Hosts`)
+  }, (error: unknown) => { ctx.logger.warn(`workspace-changes: could not remove snapshot directories of exited Hosts: ${String(error)}`) })
+  // Recorder disposals still removing their scratch directories; the Host directory is removed after them.
+  const disposing = new Set<Promise<void>>()
   const forget = (session: Session): Promise<void> => {
     const recorder = recorders.get(session)
     recorders.delete(session)
     byId.delete(session.id)
-    return recorder?.dispose() ?? Promise.resolve()
+    if (recorder === undefined) return Promise.resolve()
+    const disposal: Promise<void> = recorder.dispose().finally(() => { disposing.delete(disposal) })
+    disposing.add(disposal)
+    return disposal
   }
+  const warnFailedDisposal = (error: unknown): void => { ctx.logger.warn(`workspace-changes: ${String(error)}`) }
   ctx.effect(() => async () => {
     lifetime.abort()
-    await Promise.all([...recorders.keys()].map(forget))
+    for (const session of [...recorders.keys()]) forget(session).catch(warnFailedDisposal)
+    await Promise.allSettled([...disposing])
+    await store.dispose()
   })
   const service: WorkspaceChanges = {
     summary: (sessionId, seq) => byId.get(sessionId)?.summary(seq),
@@ -136,7 +150,7 @@ export function apply(ctx: Context, config: Config): void {
     if (recorder === undefined) {
       // The Session's directory now; `workspace-root/change` events report later moves.
       recorder = new TurnRecorder(session, ctx.get('workingDirectory')?.get(session) ?? original, {
-        git: gitRunner(), tempRoot: tmpdir(), maxFiles: config.maxFiles,
+        git: gitRunner(), store, maxFiles: config.maxFiles,
         maxFileBytes: config.maxFileBytes, diffTimeoutMs: config.diffTimeoutMs,
         warn: (message) => { ctx.logger.warn(message) },
       })
@@ -155,7 +169,7 @@ export function apply(ctx: Context, config: Config): void {
     else if (event.type === 'tool/result') recorders.get(session)?.observe(event)
     else if (event.type === 'turn/end') recorders.get(session)?.end(event.data.turn)
   })
-  ctx.on('session/disposed', (session) => { void forget(session) })
+  ctx.on('session/disposed', (session) => { forget(session).catch(warnFailedDisposal) })
   ctx.on('agent/turn-stopping', async ({ agent, turn }) => {
     await recorders.get(agent.session)?.stopping(turn)
   })

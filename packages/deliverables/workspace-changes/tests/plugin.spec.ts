@@ -1,4 +1,5 @@
 /** The plugin records each top-level turn's file changes from real git snapshots and whole-file captures, and serves their comparisons. */
+import { spawnSync } from 'node:child_process'
 import { mkdir, mkdtemp, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11,6 +12,7 @@ import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-ag
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import * as WorkspaceChanges from '../src/index.ts'
+import { TurnRecorder } from '../src/recorder.ts'
 import { changes, endTurn, git, mutate, scratchDir, settle, startTurn, toolCall } from './support.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
@@ -23,15 +25,27 @@ afterEach(async () => {
 
 const signal = new AbortController().signal
 
-async function boot(config: Partial<WorkspaceChanges.Config> = {}) {
+async function boot(config: Partial<WorkspaceChanges.Config> = {}, beforeApply: (ctx: Context) => void = () => undefined) {
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
   await ctx.plugin(SessionStore)
   await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(LocalSubprocessRuntime)
   await ctx.plugin(LocalFileSystem)
+  beforeApply(ctx)
   const fiber = await ctx.plugin(WorkspaceChanges, config as WorkspaceChanges.Config)
   return { ctx, fiber }
+}
+
+/** Point the platform temporary root at a directory until the test's cleanup; POSIX reads TMPDIR, Windows reads TMP then TEMP. */
+function redirectTemporaryRoot(directory: string): void {
+  const previous = { TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP }
+  for (const name of ['TMPDIR', 'TMP', 'TEMP'] as const) process.env[name] = directory
+  cleanups.push(async () => {
+    for (const name of ['TMPDIR', 'TMP', 'TEMP'] as const) {
+      if (previous[name] === undefined) Reflect.deleteProperty(process.env, name); else process.env[name] = previous[name]
+    }
+  })
 }
 
 /** Loose objects the repository itself holds. */
@@ -403,21 +417,14 @@ describe('workspace-changes without a repository', () => {
     const cwd = await scratchDir('dsh-workspace-changes-bounds-', cleanups)
     // The recorder places its temporary directory under the platform temp root; point that root at a scratch directory.
     const tempRoot = await scratchDir('dsh-workspace-changes-temp-', cleanups)
-    // POSIX reads TMPDIR, Windows reads TMP then TEMP.
-    const previous = { TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP }
-    for (const name of ['TMPDIR', 'TMP', 'TEMP'] as const) process.env[name] = tempRoot
-    cleanups.push(async () => {
-      for (const name of ['TMPDIR', 'TMP', 'TEMP'] as const) {
-        if (previous[name] === undefined) Reflect.deleteProperty(process.env, name); else process.env[name] = previous[name]
-      }
-    })
+    redirectTemporaryRoot(tempRoot)
     // Other tooling may create its own directories under the redirected temp root; only the recorder's count.
     const recorderDirs = async (): Promise<string[]> => (await readdir(tempRoot)).filter(name => name.startsWith('dsh-workspace-changes-'))
     await writeFile(join(cwd, 'grows.txt'), 'small\n')
     await writeFile(join(cwd, 'huge.txt'), 'a'.repeat(20))
     await writeFile(join(cwd, 'mixed.dat'), Uint8Array.of(65, 0, 66))
     await mkdir(join(cwd, 'already-dir'))
-    const { ctx } = await boot({ maxFileBytes: 16 })
+    const { ctx, fiber } = await boot({ maxFileBytes: 16 })
     const session = await createLiveSession(ctx, { id: brandString<SessionId>('bounds'), meta: { cwd } })
     startTurn(session, 1)
     await settle(ctx, session)
@@ -447,13 +454,50 @@ describe('workspace-changes without a repository', () => {
       expect(await ctx.workspaceChanges.diff(session.id, seq, index, signal)).toMatchObject({ kind: 'oversized', path: recorded!.files[index]!.path })
     }
     expect(await ctx.workspaceChanges.diff(session.id, seq, 4, signal)).toMatchObject({ kind: 'text', before: false, after: true, hunks: [{ lines: ['+x'] }] })
-    // Every copy lives under the Session's temporary directory and goes with it.
-    const [scratch, ...others] = await recorderDirs()
+    // Every copy lives under the Session's scratch directory inside the Host directory and goes with the Session.
+    const [host, ...others] = await recorderDirs()
     expect(others).toEqual([])
-    expect(scratch).toBeDefined()
-    expect((await readdir(join(tempRoot, scratch as string, 'captures'))).length).toBeGreaterThan(0)
+    expect(host).toMatch(new RegExp(`^dsh-workspace-changes-host-${process.pid}-`))
+    const sessionDirs = async (): Promise<string[]> => (await readdir(join(tempRoot, host!))).filter(name => name.startsWith('session-'))
+    const [scratch] = await sessionDirs()
+    expect((await readdir(join(tempRoot, host!, scratch!, 'captures'))).length).toBeGreaterThan(0)
     ctx.emit('session/disposed', session)
-    await vi.waitFor(async () => { expect(await recorderDirs()).toEqual([]) })
+    await vi.waitFor(async () => { expect(await sessionDirs()).toEqual([]) })
+    // The Host directory goes with the plugin.
+    await fiber.dispose()
+    expect(await recorderDirs()).toEqual([])
+  })
+
+  it('removes the snapshot directories of exited Hosts when it starts', async () => {
+    const tempRoot = await scratchDir('dsh-workspace-changes-temp-', cleanups)
+    redirectTemporaryRoot(tempRoot)
+    const exited = spawnSync(process.execPath, ['-e', '']).pid
+    await mkdir(join(tempRoot, `dsh-workspace-changes-host-${exited}-abcdef`, 'objects-0123456789abcdef'), { recursive: true })
+    const info = vi.fn()
+    await boot({}, (ctx) => { vi.spyOn(ctx.logger, 'info').mockImplementation(info) })
+    await vi.waitFor(() => { expect(info.mock.calls.flat().join('\n')).toContain('removed 1 snapshot directories of exited Hosts') })
+    expect(await readdir(tempRoot)).toEqual([])
+  })
+
+  it('warns when the temporary root cannot be listed', async () => {
+    redirectTemporaryRoot(join(await scratchDir('dsh-workspace-changes-temp-', cleanups), 'missing'))
+    const warn = vi.fn()
+    await boot({}, (ctx) => { vi.spyOn(ctx.logger, 'warn').mockImplementation(warn) })
+    await vi.waitFor(() => {
+      expect(warn.mock.calls.flat().join('\n')).toContain('could not remove snapshot directories of exited Hosts')
+    })
+  })
+
+  it('warns when a disposed Session’s scratch directory cannot be removed', async () => {
+    const cwd = await repository()
+    const { ctx } = await boot()
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => undefined)
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('busy'), meta: { cwd } })
+    startTurn(session, 1)
+    await settle(ctx, session)
+    vi.spyOn(TurnRecorder.prototype, 'dispose').mockRejectedValueOnce(new Error('scratch directory is busy'))
+    ctx.emit('session/disposed', session)
+    await vi.waitFor(() => { expect(warn).toHaveBeenCalledWith('workspace-changes: Error: scratch directory is busy') })
   })
 
   it('drops a disposed session’s recorder and starts afresh on its next turn', async () => {

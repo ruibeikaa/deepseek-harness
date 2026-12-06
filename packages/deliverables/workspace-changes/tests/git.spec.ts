@@ -6,14 +6,27 @@ import { Context } from '@deepseek-ai/cordis'
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
 import { GitRunner, blobText, diffTrees, ignoredPaths, locateGitWorkspace, snapshotTree, treeBlob } from '../src/git.ts'
 import { TurnRecorder } from '../src/recorder.ts'
+import { SnapshotStore, type SnapshotStorage } from '../src/store.ts'
 import { type SessionId } from '@deepseek-ai/dsh-session'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { git, scratchDir, startTurn, toolCall } from './support.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
-/** An object directory factory under a scratch root. */
-const objectsIn = (root: string) => () => Promise.resolve(join(root, 'objects'))
+/** Snapshot directories under a scratch root. */
+const objectsIn = (root: string) => async (): Promise<SnapshotStorage> => {
+  const scratch = join(root, 'scratch')
+  const objects = join(root, 'objects')
+  await mkdir(scratch, { recursive: true })
+  await mkdir(objects, { recursive: true })
+  return { root, scratch, objects }
+}
+
+/** Every file under a directory, as paths relative to it. */
+async function filesUnder(directory: string): Promise<string[]> {
+  const entries = await readdir(directory, { recursive: true, withFileTypes: true })
+  return entries.filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name).slice(directory.length + 1))
+}
 
 const cleanups: Array<() => Promise<unknown>> = []
 afterEach(async () => {
@@ -90,7 +103,7 @@ describe('snapshots and diffs', () => {
     const { git: runnerGit } = await runner()
     const store = objectsIn(await scratchDir('dsh-git-store-', cleanups))
     expect(await locateGitWorkspace(runnerGit, cwd, store, signal)).toBeNull()
-    const broken = { root: cwd, gitDir: join(cwd, 'missing'), scratch: cwd, env: {}, excludes: [] }
+    const broken = { root: cwd, gitDir: join(cwd, 'missing'), scratch: cwd, objects: cwd, env: {}, excludes: [] }
     await expect(snapshotTree(runnerGit, broken, signal)).rejects.toThrow('git add in')
     await expect(ignoredPaths(runnerGit, broken, ['x'], signal)).rejects.toThrow('git check-ignore failed')
     expect(await ignoredPaths(runnerGit, broken, [], signal)).toEqual(new Set())
@@ -178,8 +191,8 @@ describe('TurnRecorder', () => {
     const warnings: string[] = []
     let release!: (runner: GitRunner | null) => void
     const gate = new Promise<GitRunner | null>((resolve) => { release = resolve })
-    const tempRoot = await scratchDir('dsh-git-store-', cleanups)
-    const env = { git: gate, tempRoot, maxFiles: 10, maxFileBytes: 1024, diffTimeoutMs: 100, warn: (m: string) => { warnings.push(m) } }
+    const store = new SnapshotStore(await scratchDir('dsh-git-store-', cleanups))
+    const env = { git: gate, store, maxFiles: 10, maxFileBytes: 1024, diffTimeoutMs: 100, warn: (m: string) => { warnings.push(m) } }
     const disposed = new TurnRecorder(session, cwd, env)
     disposed.start(1)
     await new Promise(resolve => setTimeout(resolve, 5))
@@ -199,27 +212,62 @@ describe('TurnRecorder', () => {
     expect(warnings[0]).toContain('workspace-changes:')
   })
 
-  it('removes its snapshot objects on disposal and never creates them outside a repository', async () => {
+  it('removes its scratch directory on disposal, leaves the shared objects to the store, and writes nothing outside a repository', async () => {
     const tempRoot = await scratchDir('dsh-git-store-', cleanups)
+    const store = new SnapshotStore(tempRoot)
     const { ctx, git: runnerGit } = await runner()
     const env = {
-      git: Promise.resolve(runnerGit), tempRoot, maxFiles: 10, maxFileBytes: 1024, diffTimeoutMs: 100,
+      git: Promise.resolve(runnerGit), store, maxFiles: 10, maxFileBytes: 1024, diffTimeoutMs: 100,
       warn: (m: string) => { throw new Error(m) },
     }
     const plain = new TurnRecorder(await createLiveSession(ctx, { id: brandString<SessionId>('plain'), meta: { cwd: tempRoot } }), tempRoot, env)
     plain.start(1)
     await plain.settled()
     await plain.dispose()
+    expect(await readdir(tempRoot)).toEqual([])
     const cwd = await scratchDir('dsh-recorder-repo-', cleanups)
     git(cwd, 'init', '-q', '-b', 'main')
     const repo = new TurnRecorder(await createLiveSession(ctx, { id: brandString<SessionId>('repo'), meta: { cwd } }), cwd, env)
     repo.start(1)
     await repo.settled()
-    const [objects, ...others] = (await readdir(tempRoot)).filter(entry => entry.startsWith('dsh-workspace-changes-'))
+    const [host, ...others] = await readdir(tempRoot)
     expect(others).toEqual([])
-    expect(objects).toBeDefined()
+    expect(host).toMatch(new RegExp(`^dsh-workspace-changes-host-${process.pid}-`))
+    expect((await readdir(join(tempRoot, host!))).map(name => name.split('-')[0]).sort()).toEqual(['objects', 'session'])
     await repo.dispose()
+    expect((await readdir(join(tempRoot, host!))).map(name => name.split('-')[0])).toEqual(['objects'])
+    await store.dispose()
     expect(await readdir(tempRoot)).toEqual([])
+  })
+
+  it('writes an untracked file once for every Session that snapshots the same repository', async () => {
+    const cwd = await scratchDir('dsh-recorder-shared-', cleanups)
+    git(cwd, 'init', '-q', '-b', 'main')
+    await writeFile(join(cwd, 'tracked.txt'), 'tracked\n')
+    git(cwd, 'add', '-A'); git(cwd, 'commit', '-q', '-m', 'init')
+    await writeFile(join(cwd, 'download.bin'), 'large untracked download\n')
+    const tempRoot = await scratchDir('dsh-git-store-', cleanups)
+    const store = new SnapshotStore(tempRoot)
+    cleanups.push(() => store.dispose())
+    const { ctx, git: runnerGit } = await runner()
+    const env = {
+      git: Promise.resolve(runnerGit), store, maxFiles: 10, maxFileBytes: 1024, diffTimeoutMs: 100,
+      warn: (m: string) => { throw new Error(m) },
+    }
+    const recorders = await Promise.all(['one', 'two', 'three'].map(async id =>
+      new TurnRecorder(await createLiveSession(ctx, { id: brandString<SessionId>(id), meta: { cwd } }), cwd, env)))
+    for (const recorder of recorders) recorder.start(1)
+    await Promise.all(recorders.map(recorder => recorder.settled()))
+    const host = join(tempRoot, (await readdir(tempRoot))[0]!)
+    const stores = (await readdir(host)).filter(name => name.startsWith('objects-'))
+    expect(stores).toHaveLength(1)
+    expect((await readdir(host)).filter(name => name.startsWith('session-'))).toHaveLength(3)
+    const blob = git(cwd, 'hash-object', 'download.bin').trim()
+    const objects = await filesUnder(join(host, stores[0]!))
+    // One copy of the untracked blob and one shared tree, however many Sessions snapshot the repository.
+    expect(objects.filter(path => path.replace(/[\\/]/, '') === blob)).toHaveLength(1)
+    expect(objects).toHaveLength(2)
+    for (const recorder of recorders) await recorder.dispose()
   })
 
   it('keeps its own directory out of the snapshots when the temporary root lies inside the work tree', async () => {
@@ -231,8 +279,10 @@ describe('TurnRecorder', () => {
     await mkdir(tempRoot)
     const { ctx, git: runnerGit } = await runner()
     const session = await createLiveSession(ctx, { id: brandString<SessionId>('tmp-in-tree'), meta: { cwd } })
+    const store = new SnapshotStore(tempRoot)
+    cleanups.push(() => store.dispose())
     const env = {
-      git: Promise.resolve(runnerGit), tempRoot, maxFiles: 10, maxFileBytes: 1024, diffTimeoutMs: 100,
+      git: Promise.resolve(runnerGit), store, maxFiles: 10, maxFileBytes: 1024, diffTimeoutMs: 100,
       warn: (m: string) => { throw new Error(m) },
     }
     const recorder = new TurnRecorder(session, cwd, env)
